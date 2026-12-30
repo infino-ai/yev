@@ -35,7 +35,7 @@ def test_vllm_request_shape_and_order():
     assert out == [[-0.5, -1.0], [-0.5, -1.0, -1.5]]
     path, body = seen[0]
     assert path == "/v1/completions"
-    assert body["prompt"] == [1, 2, 3] and body["max_tokens"] == 1 and body["temperature"] == 0
+    assert body["prompt"] == [[1, 2, 3]] and body["max_tokens"] == 1 and body["temperature"] == 0
     assert body["allowed_token_ids"] == [10, 11] and body["logprobs"] == 2
     assert body["return_tokens_as_token_ids"] is True and body["model"] == "yev"
     # the model's generation_config must not leak penalties into the letter log-probs
@@ -56,6 +56,49 @@ def test_vllm_rejects_string_keys():
 
     with pytest.raises(EngineError, match="token_id"):
         run(VLLMBackend("http://engine", client(handler)).letter_logprobs([[1]], [[10, 11]]))
+
+
+def test_vllm_one_call_per_letter_set_in_prompt_order():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        # answer in reverse order: the client must place each choice by its index
+        choices = [{"index": i, "logprobs": {"top_logprobs": [
+            {f"token_id:{t}": -(p[-1] + 0.1 * j) for j, t in enumerate(body["allowed_token_ids"])}]}}
+            for i, p in enumerate(body["prompt"])]
+        return httpx.Response(200, json={"choices": list(reversed(choices))})
+
+    b = VLLMBackend("http://engine", client(handler))
+    prompts = [[9, 1], [9, 2], [9, 3], [9, 4]]
+    letters = [[10, 11], [10, 11, 12], [10, 11], [10, 11]]
+    out = run(b.letter_logprobs(prompts, letters))
+    assert len(seen) == 2
+    by_letters = {tuple(body["allowed_token_ids"]): body["prompt"] for body in seen}
+    assert by_letters == {(10, 11): [[9, 1], [9, 3], [9, 4]], (10, 11, 12): [[9, 2]]}
+    assert [round(x, 6) for x in out[0]] == [-1.0, -1.1]
+    assert [round(x, 6) for x in out[1]] == [-2.0, -2.1, -2.2]
+    assert [round(x, 6) for x in out[2]] == [-3.0, -3.1]
+    assert [round(x, 6) for x in out[3]] == [-4.0, -4.1]
+
+
+def test_vllm_choice_count_mismatch_is_engine_error():
+    def handler(request):
+        return vllm_ok(request)  # one choice, whatever the number of prompts
+
+    with pytest.raises(EngineError, match="1 choices for 2 prompts"):
+        run(VLLMBackend("http://engine", client(handler)).letter_logprobs([[1], [2]], [[10, 11], [10, 11]]))
+
+
+def test_vllm_duplicate_choice_index_is_engine_error():
+    def handler(request):
+        top = {"token_id:10": -0.1, "token_id:11": -0.2}
+        return httpx.Response(200, json={"choices": [{"index": 0, "logprobs": {"top_logprobs": [top]}},
+                                                     {"index": 0, "logprobs": {"top_logprobs": [top]}}]})
+
+    with pytest.raises(EngineError, match="index"):
+        run(VLLMBackend("http://engine", client(handler)).letter_logprobs([[1], [2]], [[10, 11], [10, 11]]))
 
 
 def test_sglang_request_shape_and_parse():
