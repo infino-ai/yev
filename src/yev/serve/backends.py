@@ -1,9 +1,11 @@
 """Letter log-probs from vLLM or SGLang sidecars, for ``yev serve --backend vllm|sglang``.
 
-Each question is one generation call of one token, restricted to (vLLM) or scored on (SGLang) its option letters.
+Each question is a generation of one token, restricted to (vLLM) or scored on (SGLang) its option letters.
 Prompts are token ids, so the sidecar sees exactly the prompt the transformers readout scores. The returned scores
 are log-probs, which differ from raw logits by a per-question constant, so ``readout.probs`` gives the same
-calibrated probabilities. All questions of a request go out together so the engine can share the state's prefix.
+calibrated probabilities. All questions of a request go out together so the engine can share the state's prefix:
+vLLM gets them as one ``/v1/completions`` call per set of option letters (its ``prompt`` takes a list), SGLang as
+one ``/generate`` call per question.
 """
 
 from __future__ import annotations
@@ -69,22 +71,53 @@ class VLLMBackend(_Backend):
         super().__init__(url, client)
         self.model = model
 
+    async def letter_logprobs(self, prompts: list[list[int]], letters: list[list[int]]) -> list[list[float]]:
+        # One call per set of option letters, its prompts as a list: one HTTP exchange for a request's questions
+        # instead of one each, so a request of 25 questions reaches the engine at once and the client's event loop
+        # isn't the limit on how fast questions arrive.
+        if len(prompts) != len(letters):
+            raise ValueError(f"{len(prompts)} prompts but {len(letters)} letter lists")
+        groups: dict[tuple[int, ...], list[int]] = {}
+        for i, ls in enumerate(letters):
+            groups.setdefault(tuple(ls), []).append(i)
+        out: list[list[float] | None] = [None] * len(prompts)
+
+        async def group(ls: list[int], idx: list[int]) -> None:
+            for i, scores in zip(idx, await self._many([prompts[i] for i in idx], ls)):
+                out[i] = scores
+
+        await asyncio.gather(*(group(list(ls), idx) for ls, idx in groups.items()))
+        return out  # type: ignore[return-value]
+
     async def _one(self, prompt: list[int], letters: list[int]) -> list[float]:
-        body = {"model": self.model, "prompt": prompt, "max_tokens": 1, "temperature": 0,
+        return (await self._many([prompt], letters))[0]
+
+    async def _many(self, prompts: list[list[int]], letters: list[int]) -> list[list[float]]:
+        body = {"model": self.model, "prompt": prompts, "max_tokens": 1, "temperature": 0,
                 "allowed_token_ids": letters, "logprobs": len(letters), "return_tokens_as_token_ids": True,
                 **NO_PENALTIES}
         data = await self._post("/v1/completions", body)
-        try:
-            top = data["choices"][0]["logprobs"]["top_logprobs"][0]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise EngineError(f"vllm engine returned no top_logprobs: {str(data)[:300]}") from exc
-        by_id = {}
-        for key, lp in top.items():
-            if not key.startswith("token_id:"):
-                raise EngineError(f"vllm top_logprobs key {key!r} is not 'token_id:N' "
-                                  "(the server must honour return_tokens_as_token_ids)")
-            by_id[int(key.split(":", 1)[1])] = lp
-        return self._pick(by_id, letters)
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or len(choices) != len(prompts):
+            n = len(choices) if isinstance(choices, list) else 0
+            raise EngineError(f"vllm engine returned {n} choices for {len(prompts)} prompts: {str(data)[:300]}")
+        out: list[list[float] | None] = [None] * len(prompts)
+        for pos, choice in enumerate(choices):
+            i = choice.get("index", pos) if isinstance(choice, dict) else pos
+            if not isinstance(i, int) or not 0 <= i < len(prompts) or out[i] is not None:
+                raise EngineError(f"vllm engine returned choice index {i!r} for {len(prompts)} prompts")
+            try:
+                top = choice["logprobs"]["top_logprobs"][0]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise EngineError(f"vllm engine returned no top_logprobs: {str(choice)[:300]}") from exc
+            by_id = {}
+            for key, lp in top.items():
+                if not key.startswith("token_id:"):
+                    raise EngineError(f"vllm top_logprobs key {key!r} is not 'token_id:N' "
+                                      "(the server must honour return_tokens_as_token_ids)")
+                by_id[int(key.split(":", 1)[1])] = lp
+            out[i] = self._pick(by_id, letters)
+        return out  # type: ignore[return-value]
 
 
 class SGLangBackend(_Backend):

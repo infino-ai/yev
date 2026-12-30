@@ -16,6 +16,8 @@ longer than ``max_len`` tokens. Prompts are never truncated.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any, Mapping
@@ -77,6 +79,48 @@ def _labels(messages: list[dict]) -> list[str]:
     return labels
 
 
+# How far before the first character where a request's prompts differ the shared token ids stop. The cut falls well
+# inside the text every prompt shares, so each prompt's tail is tokenized from the same place as a whole prompt is.
+SHARED_CUT_MARGIN = 64
+
+log = logging.getLogger(__name__)
+
+
+def shared_prompt_ids(tokenizer, messages_list) -> list[list[int]]:
+    """Each row's ``prompt_ids``, with the text the rows share tokenized once.
+
+    A request's questions share the system prompt and the state, so only each question's tail is tokenized on its
+    own: a request of 25 questions over a 4,000-token state reads the state once instead of 25 times. Needs a fast
+    tokenizer (character offsets). The first and last rows are checked against ``prompt_ids``; if either differs,
+    or the tokenizer can't give offsets, every row is tokenized whole, so the ids are always ``prompt_ids``' own.
+    """
+    whole = lambda: [prompt_ids(tokenizer, m) for m in messages_list]  # noqa: E731
+    if len(messages_list) < 3 or not getattr(tokenizer, "is_fast", False):
+        return whole()
+    texts = [tokenizer.apply_chat_template(m, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+             for m in messages_list]
+    limit = len(os.path.commonprefix(texts)) - SHARED_CUT_MARGIN
+    first = prompt_ids(tokenizer, messages_list[0])
+    enc = tokenizer(texts[0], add_special_tokens=False, return_offsets_mapping=True)
+    if limit <= 0 or list(enc["input_ids"]) != first:
+        return whole()
+    shared = 0
+    for k, (_, end) in enumerate(enc["offset_mapping"]):
+        if end > limit:
+            break
+        shared = k + 1
+    if shared == 0:
+        return whole()
+    cut = enc["offset_mapping"][shared - 1][1]
+    prefix = first[:shared]
+    tails = tokenizer([t[cut:] for t in texts], add_special_tokens=False)["input_ids"]
+    ids = [prefix + list(t) for t in tails]
+    if ids[0] != first or ids[-1] != prompt_ids(tokenizer, messages_list[-1]):
+        log.warning("shared prompt tokenization differed from whole prompts; tokenizing every row whole")
+        return whole()
+    return ids
+
+
 class Engine:
     def __init__(self, model_dir: str, base: str | None, calibration: str | None,
                  max_len: int = 16384, batch_tokens: int = 16384, *, model=None, tokenizer=None,
@@ -101,7 +145,7 @@ class Engine:
         return len(prompt_ids(self.tokenizer, [_message(m) for m in messages]))
 
     def _checked_ids(self, rows: list[dict]) -> list[list[int]]:
-        ids = [prompt_ids(self.tokenizer, r["messages"]) for r in rows]
+        ids = shared_prompt_ids(self.tokenizer, [r["messages"] for r in rows])
         longest = max(len(x) for x in ids)
         if longest > self.max_len:
             raise too_long(longest, self.max_len)
