@@ -151,3 +151,31 @@ def test_remote_chat_completions_endpoint(tok):
     body = r.json()
     assert body["choices"][0]["message"]["content"] == "B"  # first label scores highest in the stub
     assert {t["token"] for t in body["choices"][0]["logprobs"]["content"][0]["top_logprobs"]} == {"A", "B"}
+
+
+def test_a_gone_caller_cancels_its_engine_work(tok):
+    b = StubBackend(delay=30)
+    app = create_app(remote(tok, b))
+    body = json.dumps({"state": "s", "questions": {"c": CHOICE}}).encode()
+    messages = [{"type": "http.request", "body": body, "more_body": False}, {"type": "http.disconnect"}]
+    sent = []
+
+    async def receive():
+        return messages.pop(0) if len(messages) > 1 else messages[0]
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": "/v1/systemone", "raw_path": b"/v1/systemone", "query_string": b"", "root_path": "",
+             "headers": [(b"content-type", b"application/json")], "client": ("t", 1), "server": ("t", 80)}
+
+    async def go():
+        t = time.perf_counter()
+        await app(scope, receive, send)
+        await asyncio.sleep(0)  # let the cancelled work unwind
+        return time.perf_counter() - t
+
+    dt = asyncio.run(go())
+    assert sent[0]["status"] == 499
+    assert dt < 5 and len(b.calls) == 1 and b.inflight == 0
