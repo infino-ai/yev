@@ -79,14 +79,16 @@ def create_app(engine, model_name: str = "yev-4b") -> FastAPI:
             # The caller gone (its timeout fired), its engine work is cancelled, so
             # abandoned prompts do not queue ahead of the next caller's.
             work = asyncio.ensure_future(engine.answer_async(req.state, req.questions))
-            while True:
-                done, _ = await asyncio.wait({work}, timeout=0.25)
-                if done:
-                    return _systemone_response(*work.result())
-                if await request.is_disconnected():
-                    work.cancel()
-                    log.warning("systemone: caller disconnected; engine work cancelled")
-                    return JSONResponse({"detail": "client disconnected"}, status_code=499)
+            try:
+                while True:
+                    done, _ = await asyncio.wait({work}, timeout=0.25)
+                    if done:
+                        return _systemone_response(*work.result())
+                    if await request.is_disconnected():
+                        log.warning("systemone: caller disconnected; engine work cancelled")
+                        return JSONResponse({"detail": "client disconnected"}, status_code=499)
+            finally:
+                work.cancel()  # does nothing once done; also covers the server cancelling this handler
 
         @app.post("/v1/chat/completions", response_model=ChatResponse, response_model_exclude_none=True)
         async def chat(req: ChatRequest) -> ChatResponse:

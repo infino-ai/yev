@@ -179,3 +179,20 @@ def test_a_gone_caller_cancels_its_engine_work(tok):
     dt = asyncio.run(go())
     assert sent[0]["status"] == 499
     assert dt < 5 and len(b.calls) == 1 and b.inflight == 0
+
+
+def test_a_cancelled_handler_cancels_its_engine_work(tok):
+    b = StubBackend(delay=30)
+    app = create_app(remote(tok, b))
+
+    async def go():
+        async with _client(app) as c:
+            call = asyncio.ensure_future(c.post("/v1/systemone", json={"state": "s", "questions": {"c": CHOICE}}))
+            while not b.inflight:
+                await asyncio.sleep(0.01)
+            call.cancel()  # as a server does to a handler that outlives its shutdown timeout
+            await asyncio.gather(call, return_exceptions=True)
+            await asyncio.sleep(0)
+            return b.inflight
+
+    assert asyncio.run(asyncio.wait_for(go(), 10)) == 0
